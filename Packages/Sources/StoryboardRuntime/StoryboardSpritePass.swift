@@ -132,6 +132,14 @@ public final class StoryboardSpritePass {
 
     // ─── Content ─────────────────────────────────────────────────────────────
 
+    /// Sets what to draw: a storyboard and the textures built for it.
+    ///
+    /// Call it off the draw path (it may allocate instance buffers). A `nil`
+    /// `textures` draws nothing.
+    public func setContent(_ storyboard: OsuStoryboard, textures: StoryboardTextures?) throws {
+        try setSprites(storyboard.sprites, atlas: textures?.atlas)
+    }
+
     /// Sets the sprites to draw and the atlas they sample.
     ///
     /// Passing a `nil` atlas draws nothing.

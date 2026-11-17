@@ -32,6 +32,8 @@ let package = Package(
     ],
     products: [
         .library(name: "StoryboardCore", targets: ["StoryboardCore"]),
+        // The only product a game links: Metal-only, no AppKit, no PixelKernels.
+        .library(name: "StoryboardRuntime", targets: ["StoryboardRuntime"]),
         .library(name: "StoryboardRendering", targets: ["StoryboardRendering"]),
         .library(name: "StoryboardPersistence", targets: ["StoryboardPersistence"]),
         .library(name: "StoryboardScripting", targets: ["StoryboardScripting"]),

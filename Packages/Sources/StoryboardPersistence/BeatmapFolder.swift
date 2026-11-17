@@ -1,4 +1,5 @@
 import Foundation
+import StoryboardCore
 
 /// A beatmap folder on disk, with the case-insensitive path resolution osu!
 /// storyboards rely on.
@@ -170,27 +171,10 @@ public struct BeatmapFolder: Sendable {
     /// Total number of indexed files.
     public var fileCount: Int { filesByLowercasedPath.count }
 
-    /// Lowercases the path and converts Windows separators.
-    ///
-    /// `.` segments are dropped and `..` pops the preceding segment, so
-    /// `sb/../sb/logo.png` resolves to `sb/logo.png`. A `..` with nothing left
-    /// to pop is discarded rather than climbing out, which keeps a storyboard
-    /// confined to its own folder.
+    /// Lowercases the path and converts Windows separators; see
+    /// ``StoryboardAssetPath/normalise(_:)``.
     static func normalise(_ path: String) -> String {
-        var segments: [Substring] = []
-
-        for segment in path.replacingOccurrences(of: "\\", with: "/").split(separator: "/") {
-            switch segment {
-            case ".":
-                continue
-            case "..":
-                if !segments.isEmpty { segments.removeLast() }
-            default:
-                segments.append(segment)
-            }
-        }
-
-        return segments.joined(separator: "/").lowercased()
+        StoryboardAssetPath.normalise(path)
     }
 }
 
