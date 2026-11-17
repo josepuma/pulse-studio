@@ -50,6 +50,24 @@ public final class StoryboardSpritePass {
     /// Sprites in draw order.
     package var drawOrder: [PreparedSprite] { builder.drawOrder }
 
+    /// Creates the pass from the shaders embedded in ``SpriteShaderSource``.
+    ///
+    /// What a host that is not the editor calls: no resources to find, no
+    /// library to prepare.
+    public convenience init(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        framesInFlight: Int = 3,
+    ) throws {
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: SpriteShaderSource.source, options: nil)
+        } catch {
+            throw StoryboardRuntimeError.shaderCompilationFailed(String(describing: error))
+        }
+        try self.init(device: device, pixelFormat: pixelFormat, library: library, framesInFlight: framesInFlight)
+    }
+
     /// Creates the pass.
     ///
     /// - Parameters:

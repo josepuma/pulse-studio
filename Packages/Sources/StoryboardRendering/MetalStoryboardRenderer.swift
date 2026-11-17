@@ -155,7 +155,6 @@ public final class MetalStoryboardRenderer {
 
         pass = try StoryboardSpritePass(
             device: device, pixelFormat: pixelFormat,
-            library: try Self.makeLibrary(device: device),
             framesInFlight: Self.maxFramesInFlight,
         )
         pass.spriteHook = Self.makeHook(probe)
@@ -172,30 +171,6 @@ public final class MetalStoryboardRenderer {
     /// ``StoryboardSpritePass/projectionMatrix(widescreen:visible:)``.
     nonisolated static func projectionMatrix(widescreen: Bool, visible: CGRect?) -> matrix_float4x4 {
         StoryboardSpritePass.projectionMatrix(widescreen: widescreen, visible: visible)
-    }
-
-    /// Loads the shader library.
-    ///
-    /// SwiftPM copies `.metal` files into the resource bundle verbatim rather
-    /// than compiling them, so a prebuilt `.metallib` only exists in an Xcode
-    /// build. Prefer that when present, and otherwise compile the shader source
-    /// at startup — which also makes shader edits visible on the next launch
-    /// without a full rebuild.
-    private static func makeLibrary(device: MTLDevice) throws -> MTLLibrary {
-        if let library = try? device.makeDefaultLibrary(bundle: Bundle.module) {
-            return library
-        }
-
-        guard let url = Bundle.module.url(forResource: "Shaders", withExtension: "metal") else {
-            throw RendererError.shaderLibraryUnavailable
-        }
-
-        let source = try String(contentsOf: url, encoding: .utf8)
-        do {
-            return try device.makeLibrary(source: source, options: nil)
-        } catch {
-            throw RendererError.shaderCompilationFailed(String(describing: error))
-        }
     }
 
     // ─── Content ─────────────────────────────────────────────────────────────
