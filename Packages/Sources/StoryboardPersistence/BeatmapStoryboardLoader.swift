@@ -60,19 +60,16 @@ public enum BeatmapStoryboardLoader {
     /// - Throws: ``BeatmapFolderError/notABeatmapFolder(_:)`` when the folder
     ///   holds no difficulty, no audio and no storyboard.
     public static func load(from folder: BeatmapFolder) throws -> Result {
-        var sprites: [StoryboardSprite] = []
-
         // The shared .osb draws first, beneath any difficulty-specific events.
-        // Its sprites wait for a version: the game reads a `.osb` with the
-        // version of the `.osu` it plays, and old maps' animations depend on it.
+        // The merge applies it, with the version of the `.osu` it plays: the
+        // game reads a `.osb` that way, and old maps' animations depend on it.
         let osbPath = folder.files(withExtensions: ["osb"]).first
-        var osbSprites: [StoryboardSprite] = []
-        var samples: [StoryboardSample] = []
+        var osb: Storyboard?
         if let osbPath, let source = readText(at: osbPath, in: folder) {
-            let parsed = OsbParser.parse(source)
-            osbSprites = parsed.sprites
-            samples = parsed.samples
+            osb = OsbParser.parse(source)
         }
+        var drawing: Storyboard?
+        var drawingFormatVersion: Int?
         var timingFormatVersion: Int?
         var timingSamples: [StoryboardSample] = []
 
@@ -120,17 +117,23 @@ public enum BeatmapStoryboardLoader {
             // draws. Its sounds come along with it.
             guard !parsedSprites.isEmpty else { continue }
             contributingOsuPaths.append(osuPath)
-            samples.append(contentsOf: parsedEvents.samples)
-            sprites.append(contentsOf: Self.playing(parsedSprites, formatVersion: OsuFormatVersion.parse(source)))
+            drawing = parsedEvents
+            drawingFormatVersion = OsuFormatVersion.parse(source)
         }
 
         // No difficulty draws anything: the one that gives the timing is the
         // one played, so its sounds are the ones heard.
-        if contributingOsuPaths.isEmpty { samples.append(contentsOf: timingSamples) }
+        if contributingOsuPaths.isEmpty { drawing = Storyboard(samples: timingSamples) }
 
         // The difficulty that gives the timing is the one played, so its
         // version is the one the shared `.osb` is read with.
-        sprites.insert(contentsOf: Self.playing(osbSprites, formatVersion: timingFormatVersion), at: 0)
+        let merged = StoryboardSourceMerge.merge(
+            osb: osb,
+            osbFormatVersion: timingFormatVersion,
+            difficulty: drawing,
+            difficultyFormatVersion: drawingFormatVersion,
+        )
+        let sprites = merged.sprites
 
         // An empty storyboard is a starting point, not a failure. A folder with
         // audio and a difficulty is exactly what someone opens to write a
@@ -143,13 +146,6 @@ public enum BeatmapStoryboardLoader {
         // it is the wrong folder.
         guard !sprites.isEmpty || timing != nil || hasAudio(in: folder) else {
             throw BeatmapFolderError.notABeatmapFolder(folder.name)
-        }
-
-        // Parsers number sprites per file, so ids collide once files are merged.
-        sprites = sprites.enumerated().map { index, sprite in
-            var renumbered = sprite
-            renumbered.id = "sprite_\(index)"
-            return renumbered
         }
 
         let missing = Set(sprites.flatMap(AnimationFrames.paths(of:)))
@@ -173,21 +169,8 @@ public enum BeatmapStoryboardLoader {
             difficulties: difficulties,
             timingOsuPath: timingOsuPath,
         )
-        result.samples = samples
+        result.samples = merged.samples
         return result
-    }
-
-    /// Sprites with each animation set to the delay the game plays for a file
-    /// of this version. The written delay is kept for the round-trip.
-    private static func playing(_ sprites: [StoryboardSprite], formatVersion: Int?) -> [StoryboardSprite] {
-        sprites.map { sprite in
-            guard var animation = sprite.animation else { return sprite }
-            let delay = AnimationFrames.playbackDelay(animation.frameDelay, formatVersion: formatVersion)
-            animation.playbackFrameDelay = delay == animation.frameDelay ? nil : delay
-            var playing = sprite
-            playing.animation = animation
-            return playing
-        }
     }
 
     private static func fileStem(_ path: String) -> String {
