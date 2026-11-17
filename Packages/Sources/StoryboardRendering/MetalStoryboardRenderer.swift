@@ -3,14 +3,14 @@ import MetalKit
 import PixelKernels
 import StoryboardCore
 import StoryboardRuntime
-import StoryboardShaderTypes
 import simd
 
-/// Draws resolved storyboard sprites with Metal.
+/// Draws resolved storyboard sprites with Metal, for the editor.
 ///
-/// Sprites are batched into one instance buffer and split into two draw calls,
-/// one per blend mode. Textures live in a single array texture, so a whole
-/// batch samples without rebinding.
+/// The sprite drawing itself lives in `StoryboardSpritePass`, which a game can
+/// use without the editor. This type is the editor's host around it: it owns
+/// the command queue, the frame-in-flight semaphore, the selection and hover
+/// measuring, the drag preview and the gameplay overlay.
 /// Driven from `MTKViewDelegate.draw(in:)`, which AppKit calls on the main
 /// thread, so the whole renderer is main-actor isolated.
 @MainActor
@@ -18,19 +18,14 @@ public final class MetalStoryboardRenderer {
     public let device: MTLDevice
 
     private let commandQueue: MTLCommandQueue
-    private let normalPipeline: MTLRenderPipelineState
-    private let additivePipeline: MTLRenderPipelineState
-    private let untexturedPipeline: MTLRenderPipelineState
-    private let samplerState: MTLSamplerState
+    private let pass: StoryboardSpritePass
+    private let probe = FrameProbe()
     private let pixelFormat: MTLPixelFormat
 
     /// Triple buffering: the CPU writes frame N+2 while the GPU reads frame N.
     private static let maxFramesInFlight = 3
     private let frameSemaphore = DispatchSemaphore(value: maxFramesInFlight)
-    private var instanceBuffers: [MTLBuffer] = []
-    private var uniformBuffers: [MTLBuffer] = []
     private var frameIndex = 0
-    private var instanceCapacity = 0
 
     /// Sprite images packed into array-texture pages.
     private var atlas: TextureAtlas?
@@ -62,30 +57,8 @@ public final class MetalStoryboardRenderer {
     /// Frames the overlay has actually drawn.
     public var overlayPassCount: Int { overlay.value?.passCount ?? 0 }
 
-    /// Sprites are drawn in this order; layers are sorted bottom to top.
-    private var drawOrder: [PreparedSprite] = []
-
-    /// `drawOrder`, bucketed by when each sprite is on screen.
-    private var liveIndex = StoryboardResolver.LiveIndex([])
-    private var scratchStates: [SpriteRenderState] = []
-
-    /// Sprite instances for the current frame, in storyboard draw order.
-    private var instances: [SpriteInstance] = []
-
-    /// Which prepared sprite each resolved state came from.
-    private var scratchIndices: [Int] = []
-
-    /// A run of consecutive instances sharing one blend mode.
-    private struct DrawBatch {
-        let start: Int
-        var count: Int
-        let isAdditive: Bool
-    }
-
-    private var batches: [DrawBatch] = []
-
     /// Sprites drawn in the most recent frame, for on-screen diagnostics.
-    public private(set) var lastDrawnCount = 0
+    public var lastDrawnCount: Int { pass.lastDrawnCount }
 
     /// The clip whose sprites should be measured, if any.
     ///
@@ -95,27 +68,36 @@ public final class MetalStoryboardRenderer {
     /// once cost 12ms a frame.
     ///
     /// A set, so a group selection is framed as one box around all of it.
-    public var measuredClipIDs: Set<String> = []
+    public var measuredClipIDs: Set<String> {
+        get { probe.measuredClipIDs }
+        set { probe.measuredClipIDs = newValue }
+    }
 
     /// A clip being dragged, drawn where the drag has taken it.
     ///
     /// Applied after the box is measured, so the box keeps describing where
     /// the clip is in the document: the selection frame adds the drag itself,
     /// and a box that already contained it would show it twice.
-    public var preview: ClipPreview?
+    public var preview: ClipPreview? {
+        get { probe.preview }
+        set { probe.preview = newValue }
+    }
 
     /// The box around `measuredClipIDs`' sprites, as of the last frame drawn.
-    public private(set) var measuredBounds: ClipBounds?
+    public var measuredBounds: ClipBounds? { probe.measuredBounds }
 
     /// The clip under the pointer, outlined so it can be picked.
     ///
     /// Measured in the same pass as the selection, for the same reason: the
     /// states are already resolved, and the outline has to follow a clip that
     /// moves while the pointer rests over it.
-    public var hoveredClipID: String?
+    public var hoveredClipID: String? {
+        get { probe.hoveredClipID }
+        set { probe.hoveredClipID = newValue }
+    }
 
     /// The box around `hoveredClipID`'s sprites, as of the last frame drawn.
-    public private(set) var hoveredBounds: ClipBounds?
+    public var hoveredBounds: ClipBounds? { probe.hoveredBounds }
 
     /// Which clip is drawn at a point on the stage, as of the last frame.
     ///
@@ -127,9 +109,12 @@ public final class MetalStoryboardRenderer {
     ///   not be picked — those are clicked through.
     public func clip(at point: (x: Double, y: Double), owner: (String) -> String?) -> String? {
         var candidates: [CanvasHitTest.Candidate] = []
-        candidates.reserveCapacity(scratchStates.count)
-        for (position, state) in scratchStates.enumerated() {
-            let sprite = drawOrder[scratchIndices[position]]
+        let (states, indices) = pass.lastFrame
+        let drawOrder = pass.drawOrder
+        let atlas = pass.atlas
+        candidates.reserveCapacity(states.count)
+        for (position, state) in states.enumerated() {
+            let sprite = drawOrder[indices[position]]
             // The same decision drawing made, so what can be picked is what
             // is on screen: a missing animation frame is not there to click.
             let entry: TextureAtlas.Entry?
@@ -159,8 +144,6 @@ public final class MetalStoryboardRenderer {
         return CanvasHitTest.clip(at: point, in: candidates, owner: owner)
     }
 
-    // ─── Setup ───────────────────────────────────────────────────────────────
-
     public init(device: MTLDevice, pixelFormat: MTLPixelFormat) throws {
         self.device = device
         self.pixelFormat = pixelFormat
@@ -170,106 +153,25 @@ public final class MetalStoryboardRenderer {
         }
         commandQueue = queue
 
-        let library = try Self.makeLibrary(device: device)
-
-        guard let vertexFunction = library.makeFunction(name: "spriteVertex") else {
-            throw RendererError.missingShaderFunction("spriteVertex")
-        }
-        guard let fragmentFunction = library.makeFunction(name: "spriteFragment") else {
-            throw RendererError.missingShaderFunction("spriteFragment")
-        }
-        guard let untexturedFragment = library.makeFunction(name: "spriteFragmentUntextured") else {
-            throw RendererError.missingShaderFunction("spriteFragmentUntextured")
-        }
-
-        normalPipeline = try Self.makePipeline(
+        pass = try StoryboardSpritePass(
             device: device, pixelFormat: pixelFormat,
-            vertex: vertexFunction, fragment: fragmentFunction,
-            blend: .normal, label: "Sprite/Normal",
+            library: try Self.makeLibrary(device: device),
+            framesInFlight: Self.maxFramesInFlight,
         )
-        additivePipeline = try Self.makePipeline(
-            device: device, pixelFormat: pixelFormat,
-            vertex: vertexFunction, fragment: fragmentFunction,
-            blend: .additive, label: "Sprite/Additive",
-        )
-        untexturedPipeline = try Self.makePipeline(
-            device: device, pixelFormat: pixelFormat,
-            vertex: vertexFunction, fragment: untexturedFragment,
-            blend: .normal, label: "Sprite/Untextured",
-        )
-
-        let samplerDescriptor = MTLSamplerDescriptor()
-        samplerDescriptor.minFilter = .linear
-        samplerDescriptor.magFilter = .linear
-        // Follows the atlas rather than being chosen here: filtering between
-        // levels a texture does not have is undefined, and the hardware then
-        // samples whatever it finds — which appears as detail the sprite never
-        // had.
-        samplerDescriptor.mipFilter = TextureAtlas.isMipmapped ? .linear : .notMipmapped
-        samplerDescriptor.sAddressMode = .clampToEdge
-        samplerDescriptor.tAddressMode = .clampToEdge
-        guard let sampler = device.makeSamplerState(descriptor: samplerDescriptor) else {
-            throw RendererError.samplerCreationFailed
-        }
-        samplerState = sampler
-
-        for index in 0..<Self.maxFramesInFlight {
-            guard let uniformBuffer = device.makeBuffer(
-                length: MemoryLayout<Uniforms>.stride,
-                options: .storageModeShared,
-            ) else {
-                throw RendererError.bufferAllocationFailed
-            }
-            uniformBuffer.label = "Uniforms[\(index)]"
-            uniformBuffers.append(uniformBuffer)
-        }
-
-        try growInstanceBuffers(to: 4096)
+        pass.spriteHook = Self.makeHook(probe)
     }
 
-    /// Blend configurations. Additive is the one SpriteKit made awkward: here
-    /// it is just a second pipeline with `.one`/`.one` factors.
-    private enum BlendMode {
-        case normal
-        case additive
+    /// Built outside the actor on purpose: a closure created in a main-actor
+    /// method inherits main-actor isolation and traps if it runs elsewhere.
+    /// The probe is a plain class, so the hook has nothing to be isolated to.
+    private nonisolated static func makeHook(_ probe: FrameProbe) -> SpriteFrameBuilder.SpriteHook {
+        { sprite, state, size in probe.visit(sprite, &state, size) }
     }
 
-    private static func makePipeline(
-        device: MTLDevice,
-        pixelFormat: MTLPixelFormat,
-        vertex: MTLFunction,
-        fragment: MTLFunction,
-        blend: BlendMode,
-        label: String,
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = label
-        descriptor.vertexFunction = vertex
-        descriptor.fragmentFunction = fragment
-
-        guard let attachment = descriptor.colorAttachments[0] else {
-            throw RendererError.pipelineCreationFailed(label)
-        }
-        attachment.pixelFormat = pixelFormat
-        attachment.isBlendingEnabled = true
-        attachment.rgbBlendOperation = .add
-        attachment.alphaBlendOperation = .add
-
-        switch blend {
-        case .normal:
-            // Textures are premultiplied, so source colour is used as-is.
-            attachment.sourceRGBBlendFactor = .one
-            attachment.sourceAlphaBlendFactor = .one
-            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        case .additive:
-            attachment.sourceRGBBlendFactor = .one
-            attachment.sourceAlphaBlendFactor = .one
-            attachment.destinationRGBBlendFactor = .one
-            attachment.destinationAlphaBlendFactor = .one
-        }
-
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+    /// The projection the sprite pass uses; see
+    /// ``StoryboardSpritePass/projectionMatrix(widescreen:visible:)``.
+    nonisolated static func projectionMatrix(widescreen: Bool, visible: CGRect?) -> matrix_float4x4 {
+        StoryboardSpritePass.projectionMatrix(widescreen: widescreen, visible: visible)
     }
 
     /// Loads the shader library.
@@ -309,30 +211,6 @@ public final class MetalStoryboardRenderer {
         _ sprites: [PreparedSprite],
         textureProvider: (String) -> MTKTextureLoader.Source?,
     ) throws {
-        // Sort by layer only, keeping file order within each one: a storyboard
-        // declares its own back-to-front ordering, and additive sprites in
-        // particular look wrong when that order changes.
-        //
-        // Swift's `sorted(by:)` is not guaranteed stable, so the original index
-        // is the tie-breaker. Comparing ids would sort them as strings, putting
-        // "sprite_10" before "sprite_9".
-        drawOrder = sprites.enumerated()
-            .sorted { lhs, rhs in
-                lhs.element.layer.renderOrder == rhs.element.layer.renderOrder
-                    ? lhs.offset < rhs.offset
-                    : lhs.element.layer.renderOrder < rhs.element.layer.renderOrder
-            }
-            .map(\.element)
-
-        // Bucketed by time, so a frame looks at the sprites that could be on
-        // screen rather than at every sprite in the storyboard.
-        //
-        // Built here because it costs about as much as the sort and is worth it
-        // once: measured on a grid-filtered emitter, the per-frame scan fell
-        // from 3.02ms to 0.11ms — and that scan was the frame, with the drawing
-        // itself costing 2ms.
-        liveIndex = StoryboardResolver.LiveIndex(drawOrder)
-
         // Rebuild the atlas only when the set of images actually changed.
         //
         // Editing an effect's parameters changes where its particles go, never
@@ -341,13 +219,11 @@ public final class MetalStoryboardRenderer {
         // visible stall on every drag of a slider, spent to arrive at the atlas
         // already on the GPU.
         //
-        // This is the same split any compositor makes: the pixels of an asset
-        // and the transform applied to them change for different reasons and at
-        // different rates.
         // Compared before sorting: building the set is proportional to the
         // sprite count and runs on every drag event, while sorting it only
         // matters when it has actually changed.
         let paths = FrameTextures.atlasPaths(for: sprites)
+        var atlas = pass.atlas
         // Rebuild when the set of images changed, and also when the last build
         // could not find one of them: a path that resolved to nothing is drawn
         // as a flat quad, and the file it names is exactly the one someone is
@@ -355,15 +231,10 @@ public final class MetalStoryboardRenderer {
         // square until the project is reopened, since the paths themselves
         // never changed.
         if paths != atlasPaths || atlas?.hasMissingTextures == true {
-            try loadTextures(paths: paths, textureProvider: textureProvider)
+            atlas = loadTextures(paths: paths, textureProvider: textureProvider)
             atlasPaths = paths
         }
-
-        if drawOrder.count > instanceCapacity {
-            try growInstanceBuffers(to: drawOrder.count)
-        }
-        scratchStates.reserveCapacity(drawOrder.count)
-        instances.reserveCapacity(drawOrder.count)
+        try pass.setSprites(sprites, atlas: atlas)
     }
 
     /// The image paths the current atlas was built from, so an unchanged set
@@ -373,12 +244,12 @@ public final class MetalStoryboardRenderer {
     private func loadTextures(
         paths: [String],
         textureProvider: (String) -> MTKTextureLoader.Source?,
-    ) throws {
+    ) -> TextureAtlas? {
         // The placeholder rides along in every atlas, made in code, so a
         // missing image always has a real flat quad to draw. It is added here
         // and not to the compared path set: it never changes.
         let placeholder = FrameTextures.placeholderPath
-        atlas = TextureAtlas(
+        return TextureAtlas(
             device: device,
             commandQueue: commandQueue,
             paths: paths + [placeholder],
@@ -387,23 +258,6 @@ public final class MetalStoryboardRenderer {
             },
             maskBuilder: StoryboardImageSource.maskBuilder,
         )
-    }
-
-    private func growInstanceBuffers(to count: Int) throws {
-        let capacity = max(count, instanceCapacity * 2, 1024)
-        instanceBuffers.removeAll(keepingCapacity: true)
-
-        for index in 0..<Self.maxFramesInFlight {
-            guard let buffer = device.makeBuffer(
-                length: MemoryLayout<SpriteInstance>.stride * capacity,
-                options: .storageModeShared,
-            ) else {
-                throw RendererError.bufferAllocationFailed
-            }
-            buffer.label = "Instances[\(index)]"
-            instanceBuffers.append(buffer)
-        }
-        instanceCapacity = capacity
     }
 
     // ─── Drawing ─────────────────────────────────────────────────────────────
@@ -438,7 +292,7 @@ public final class MetalStoryboardRenderer {
             map: gameplay,
             time: time,
             target: target,
-            projection: Self.projectionMatrix(widescreen: isWidescreen, visible: visibleArea),
+            projection: StoryboardSpritePass.projectionMatrix(widescreen: isWidescreen, visible: visibleArea),
             widescreen: isWidescreen,
             frameSlot: frameIndex,
         )
@@ -489,35 +343,12 @@ public final class MetalStoryboardRenderer {
         visible: CGRect?,
         finish: (MTLCommandBuffer) -> Void,
     ) {
-
         frameSemaphore.wait()
         frameIndex = (frameIndex + 1) % Self.maxFramesInFlight
 
-        buildInstances(at: time)
-
-        let instanceBuffer = instanceBuffers[frameIndex]
-        let uniformBuffer = uniformBuffers[frameIndex]
-
-        lastDrawnCount = instances.count
-
-        if !instances.isEmpty {
-            let pointer = instanceBuffer.contents().bindMemory(
-                to: SpriteInstance.self,
-                capacity: instanceCapacity,
-            )
-            instances.withUnsafeBufferPointer { source in
-                guard let base = source.baseAddress else { return }
-                pointer.update(from: base, count: source.count)
-            }
-        }
-
-        var uniforms = Uniforms(
-            projection: Self.projectionMatrix(widescreen: isWidescreen, visible: visible),
-        )
-        uniformBuffer.contents().copyMemory(
-            from: &uniforms,
-            byteCount: MemoryLayout<Uniforms>.stride,
-        )
+        // Boxes are measured while the pass resolves this frame, so start clean:
+        // a clip that stopped being drawn must not keep its last box.
+        probe.beginFrame()
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
@@ -527,189 +358,16 @@ public final class MetalStoryboardRenderer {
         }
 
         encoder.label = "StoryboardPass"
-        // Mirrored sprites have reversed winding, so both faces must draw.
-        encoder.setCullMode(.none)
-        encoder.setVertexBuffer(instanceBuffer, offset: 0, index: Int(BufferIndexInstances.rawValue))
-        encoder.setVertexBuffer(uniformBuffer, offset: 0, index: Int(BufferIndexUniforms.rawValue))
-        encoder.setFragmentSamplerState(samplerState, index: 0)
-
-        let textured = atlas != nil
-        if let atlas {
-            encoder.setFragmentTexture(atlas.texture, index: 0)
-        }
-
-        // Draw in storyboard order, switching pipeline only where the blend
-        // mode changes. Drawing all normal sprites and then all additive ones
-        // would be fewer state changes but wrong: a storyboard interleaves them
-        // deliberately, and an additive flash must land under whatever the
-        // storyboard draws after it.
-        for batch in batches {
-            let pipeline: MTLRenderPipelineState = if !textured {
-                untexturedPipeline
-            } else if batch.isAdditive {
-                additivePipeline
-            } else {
-                normalPipeline
-            }
-
-            encoder.setRenderPipelineState(pipeline)
-            encoder.drawPrimitives(
-                type: .triangle,
-                vertexStart: 0,
-                vertexCount: 6,
-                instanceCount: batch.count,
-                baseInstance: batch.start,
-            )
-        }
-
+        pass.encode(
+            into: encoder, atMilliseconds: time, widescreen: isWidescreen,
+            visible: visible, brightness: 1, frameSlot: frameIndex,
+        )
         encoder.endEncoding()
-
 
         commandBuffer.addCompletedHandler { [frameSemaphore] _ in
             frameSemaphore.signal()
         }
         finish(commandBuffer)
-    }
-
-    /// Turns resolved states into GPU instances, in storyboard draw order,
-    /// recording where the blend mode changes so drawing can batch by run.
-    private func buildInstances(at time: Double) {
-        StoryboardResolver.resolve(
-            liveIndex, at: time,
-            into: &scratchStates, indices: &scratchIndices,
-        )
-
-        instances.removeAll(keepingCapacity: true)
-        batches.removeAll(keepingCapacity: true)
-        var measured: ClipBounds?
-        var hovered: ClipBounds?
-
-        // `resolve` reports which prepared sprite each state came from, so the
-        // metadata is one subscript away.
-        //
-        // This used to walk both lists in step comparing ids, which is a string
-        // comparison per sprite per frame — over *every* sprite rather than
-        // every live one. Measured on a grid-filtered emitter, 14,845 sprites
-        // cost 9ms a frame with nothing drawn at all.
-        for (position, state) in scratchStates.enumerated() {
-            let sprite = drawOrder[scratchIndices[position]]
-
-            guard state.visible, state.opacity > 0 else { continue }
-
-            // Without an entry nothing may sample the atlas: the old fallback,
-            // slice 0 with the full UV rectangle, drew a whole page of other
-            // sprites squeezed into the quad. A plain sprite whose image is
-            // missing draws the flat grey placeholder, so a broken path is
-            // visible; a missing animation frame draws nothing.
-            guard let atlas else { continue }
-            let entry: TextureAtlas.Entry
-            let size: SIMD2<Float>
-            switch FrameTextures.draw(for: sprite, frameIndex: state.frameIndex, in: atlas.entries) {
-            case let .texture(found):
-                entry = found
-                size = found.pixelSize
-            case .placeholder:
-                guard let placeholder = atlas.entries[FrameTextures.placeholderPath] else { continue }
-                entry = placeholder
-                size = FrameTextures.placeholderSize
-            case .nothing:
-                continue
-            }
-
-            let isSelected = !measuredClipIDs.isEmpty
-                && ClipBounds.sprite(sprite.id, belongsToAnyOf: measuredClipIDs)
-            let isHovered = hoveredClipID.map { ClipBounds.sprite(sprite.id, belongsTo: $0) } ?? false
-            if isSelected || isHovered {
-                let box = ClipBounds.around(
-                    [state],
-                    sizeOf: { _ in (width: Double(size.x), height: Double(size.y)) },
-                    originOf: { _ in sprite.origin },
-                )
-                if let box, isSelected { measured = measured.map { $0.union(box) } ?? box }
-                if let box, isHovered { hovered = hovered.map { $0.union(box) } ?? box }
-            }
-
-            var state = state
-            if let preview, preview.covers(sprite.id) { preview.apply(to: &state) }
-
-            let scaledWidth = size.x * Float(state.scaleX)
-            let scaledHeight = size.y * Float(state.scaleY)
-
-            // Mirroring is a sign flip on the half-extent, which turns the image
-            // over. The shader takes the anchor offset from the absolute value,
-            // so the box stays put and only its pixels mirror — osu!'s in-place
-            // flip.
-            let halfSize = SIMD2<Float>(
-                scaledWidth * 0.5 * (state.flipH ? -1 : 1),
-                scaledHeight * 0.5 * (state.flipV ? -1 : 1),
-            )
-
-            let anchor = sprite.origin.anchor
-            let opacity = Float(state.opacity)
-
-            let instance = SpriteInstance(
-                // The origin itself — the shader offsets the quad around it.
-                position: SIMD2<Float>(
-                    Float(state.x) + OsuCanvas.offset(widescreen: isWidescreen),
-                    Float(state.y),
-                ),
-                halfSize: halfSize,
-                anchor: SIMD2<Float>(anchor.x, anchor.y),
-                rotation: Float(state.rotation),
-                textureIndex: entry.slice,
-                // Straight colour and alpha — the fragment shader premultiplies
-                // once it has sampled the texture.
-                color: SIMD4<Float>(
-                    Float(state.r) / 255,
-                    Float(state.g) / 255,
-                    Float(state.b) / 255,
-                    opacity,
-                ),
-                uvRect: entry.uvRect,
-            )
-
-            // Extend the open batch when the blend mode matches, else start one.
-            if var last = batches.last, last.isAdditive == state.additive {
-                last.count += 1
-                batches[batches.count - 1] = last
-            } else {
-                batches.append(DrawBatch(
-                    start: instances.count,
-                    count: 1,
-                    isAdditive: state.additive,
-                ))
-            }
-
-            instances.append(instance)
-        }
-
-        measuredBounds = measured
-        hoveredBounds = hovered
-    }
-
-    /// Orthographic projection from canvas space to clip space.
-    ///
-    /// Canvas space has Y increasing downwards; clip space has Y increasing
-    /// upwards, so the Y row is negated.
-    ///
-    /// Maps `visible` — the part of the canvas the view shows, in canvas units
-    /// — onto the whole view. Without one, the stage exactly fills it, which is
-    /// the fitted view; zoomed out, the visible area is larger than the stage
-    /// and what sits off it is drawn around it.
-    nonisolated static func projectionMatrix(widescreen: Bool, visible: CGRect?) -> matrix_float4x4 {
-        let (stageWidth, stageHeight) = OsuCanvas.size(widescreen: widescreen)
-        let area = visible ?? CGRect(x: 0, y: 0, width: CGFloat(stageWidth), height: CGFloat(stageHeight))
-        let width = Float(area.width)
-        let height = Float(area.height)
-        let minX = Float(area.minX)
-        let minY = Float(area.minY)
-
-        return matrix_float4x4(columns: (
-            SIMD4<Float>(2 / width, 0, 0, 0),
-            SIMD4<Float>(0, -2 / height, 0, 0),
-            SIMD4<Float>(0, 0, 1, 0),
-            SIMD4<Float>(-1 - 2 * minX / width, 1 + 2 * minY / height, 0, 1),
-        ))
     }
 }
 
@@ -741,5 +399,42 @@ extension StoryboardImageSource {
             bytes, width: width, height: height, bytesPerRow: bytesPerRow,
             toWidth: maskWidth, height: maskHeight,
         )
+    }
+}
+
+
+/// Measures the selected and hovered clips and applies the drag preview, from
+/// inside the sprite pass's per-sprite hook.
+///
+/// A plain class, not main-actor isolated: the hook is a non-`@Sendable`
+/// closure the pass calls on the thread that encodes, which is main here.
+private final class FrameProbe {
+    var measuredClipIDs: Set<String> = []
+    var hoveredClipID: String?
+    var preview: ClipPreview?
+    private(set) var measuredBounds: ClipBounds?
+    private(set) var hoveredBounds: ClipBounds?
+
+    /// Clears last frame's boxes; the pass then fills them while it encodes.
+    func beginFrame() {
+        measuredBounds = nil
+        hoveredBounds = nil
+    }
+
+    func visit(_ sprite: PreparedSprite, _ state: inout SpriteRenderState, _ size: SIMD2<Float>) {
+        let isSelected = !measuredClipIDs.isEmpty
+            && ClipBounds.sprite(sprite.id, belongsToAnyOf: measuredClipIDs)
+        let isHovered = hoveredClipID.map { ClipBounds.sprite(sprite.id, belongsTo: $0) } ?? false
+        if isSelected || isHovered {
+            let box = ClipBounds.around(
+                [state],
+                sizeOf: { _ in (width: Double(size.x), height: Double(size.y)) },
+                originOf: { _ in sprite.origin },
+            )
+            if let box, isSelected { measuredBounds = measuredBounds.map { $0.union(box) } ?? box }
+            if let box, isHovered { hoveredBounds = hoveredBounds.map { $0.union(box) } ?? box }
+        }
+        // After measuring: the box describes the document, not the drag.
+        if let preview, preview.covers(sprite.id) { preview.apply(to: &state) }
     }
 }

@@ -23,7 +23,7 @@ struct OverlayBoundaryTests {
     func sharedPathIsOverlayFree() throws {
         let source = try rendererSource()
         let publicRender = try slice(source, from: "public func render(", to: "/// The frame itself")
-        let privateRender = try slice(source, from: "/// The frame itself", to: "/// Turns resolved states")
+        let privateRender = try slice(source, from: "/// The frame itself", to: "// ─── Runtime types")
         // Make sure the slices are the right code, not empty or shifted.
         #expect(publicRender.contains("waitUntilCompleted"))
         #expect(privateRender.contains("makeRenderCommandEncoder"))
