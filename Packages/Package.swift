@@ -28,6 +28,7 @@ let package = Package(
     name: "AnimateEditor",
     platforms: [
         .macOS(.v14),
+        .iOS(.v17),
     ],
     products: [
         .library(name: "StoryboardCore", targets: ["StoryboardCore"]),
