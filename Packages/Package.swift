@@ -74,12 +74,25 @@ let package = Package(
             name: "StoryboardShaderTypes",
         ),
 
+        // The part of the sprite renderer a game can host: canvas geometry, the
+        // texture atlas and frame textures. Metal only: no AppKit, no MetalKit,
+        // and no PixelKernels (alpha masks are editor-only, injected by the
+        // host). Depends on the core and the shader structs alone.
+        .target(
+            name: "StoryboardRuntime",
+            dependencies: ["StoryboardCore", "StoryboardShaderTypes"],
+        ),
+        .testTarget(
+            name: "StoryboardRuntimeTests",
+            dependencies: ["StoryboardRuntime", "StoryboardCore", "StoryboardShaderTypes"],
+        ),
+
         // `Shaders.metal` is copied verbatim, not compiled: SwiftPM has no Metal
         // compilation step, so the renderer builds the library from source at
         // startup. See MetalStoryboardRenderer.makeLibrary(device:).
         .target(
             name: "StoryboardRendering",
-            dependencies: ["StoryboardCore", "StoryboardShaderTypes", "PixelKernels"],
+            dependencies: ["StoryboardCore", "StoryboardRuntime", "StoryboardShaderTypes", "PixelKernels"],
             resources: [.copy("Shaders.metal"), .copy("Particles")],
         ),
         // Per-pixel loops for the derived Look textures, optimised even in a
@@ -96,7 +109,7 @@ let package = Package(
         ),
         .testTarget(
             name: "StoryboardRenderingTests",
-            dependencies: ["StoryboardRendering", "StoryboardShaderTypes"],
+            dependencies: ["StoryboardRendering", "StoryboardRuntime", "StoryboardShaderTypes"],
             resources: [.copy("../../Sources/StoryboardRendering/Shaders.metal")],
         ),
 

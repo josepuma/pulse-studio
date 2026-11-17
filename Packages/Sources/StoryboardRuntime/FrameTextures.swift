@@ -8,9 +8,9 @@ import UniformTypeIdentifiers
 ///
 /// Kept apart from the renderer and free of Metal so CI, which has no GPU, can
 /// still check the choices that decide what ends up on screen.
-enum FrameTextures {
+package enum FrameTextures {
     /// What a sprite draws this frame.
-    enum Draw<Entry> {
+    package enum Draw<Entry> {
         /// Its own image.
         case texture(Entry)
         /// A flat grey quad: a plain sprite whose file is missing, kept visible
@@ -29,7 +29,7 @@ enum FrameTextures {
     /// The one rule every caller shares: without an entry, nothing may sample
     /// the atlas. The fallback used to be slice 0 with the full UV rectangle,
     /// which drew a whole atlas page of other sprites squeezed into the quad.
-    static func draw<Entry>(
+    package static func draw<Entry>(
         for sprite: PreparedSprite,
         frameIndex: Int,
         in entries: [String: Entry],
@@ -44,17 +44,17 @@ enum FrameTextures {
     ///
     /// Prefixed like the other app-made images (`__builtin__`, `__derived__`,
     /// `__text__`), so no path from a beatmap can name it.
-    static let placeholderPath = "__placeholder__/missing.png"
+    package static let placeholderPath = "__placeholder__/missing.png"
 
     /// The size a placeholder quad is drawn at, in storyboard units.
-    static let placeholderSize = SIMD2<Float>(100, 100)
+    package static let placeholderSize = SIMD2<Float>(100, 100)
 
     /// A small opaque mid-grey PNG.
     ///
     /// Grey rather than white so it reads on a black stage and on a white
     /// background alike; the sprite's own tint still multiplies it, which is
     /// what a quad standing in for an image should do.
-    static let placeholderImage: Data = {
+    package static let placeholderImage: Data = {
         let side = 4
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         for offset in stride(from: 0, to: pixels.count, by: 4) {
@@ -79,14 +79,14 @@ enum FrameTextures {
     }()
 
     /// The file drawn for a sprite at a frame.
-    static func path(for sprite: PreparedSprite, frameIndex: Int) -> String {
+    package static func path(for sprite: PreparedSprite, frameIndex: Int) -> String {
         sprite.texturePath(frameIndex: frameIndex)
     }
 
     /// The atlas entry for the current frame. Each frame has its own, so its
     /// pixel size and alpha mask are the frame's own and not the first one's.
     /// `nil` is a missing image; ``draw(for:frameIndex:in:)`` says what to do.
-    static func entry<Entry>(
+    package static func entry<Entry>(
         for sprite: PreparedSprite,
         frameIndex: Int,
         in entries: [String: Entry],
@@ -96,7 +96,7 @@ enum FrameTextures {
 
     /// Every file the atlas must hold, sorted and without repeats. Sorted so
     /// "did the set change" is a plain comparison.
-    static func atlasPaths(for sprites: [PreparedSprite]) -> [String] {
+    package static func atlasPaths(for sprites: [PreparedSprite]) -> [String] {
         var seen = Set<String>()
         for sprite in sprites {
             for path in sprite.texturePaths { seen.insert(path) }

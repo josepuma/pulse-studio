@@ -1,7 +1,7 @@
 import Testing
 
 import StoryboardCore
-@testable import StoryboardRendering
+@testable import StoryboardRuntime
 
 /// Which image an animated sprite draws, and which images the atlas must hold.
 ///

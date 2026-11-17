@@ -1,6 +1,6 @@
 import Testing
 
-@testable import StoryboardRendering
+@testable import StoryboardRuntime
 
 @Suite("OsuCanvas")
 struct OsuCanvasTests {

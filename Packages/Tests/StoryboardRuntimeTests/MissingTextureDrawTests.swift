@@ -4,7 +4,7 @@ import ImageIO
 import Testing
 
 import StoryboardCore
-@testable import StoryboardRendering
+@testable import StoryboardRuntime
 
 /// What a sprite draws when its image is not in the atlas.
 ///

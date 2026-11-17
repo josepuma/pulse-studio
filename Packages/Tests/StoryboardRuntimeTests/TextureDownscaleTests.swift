@@ -1,9 +1,9 @@
 import CoreGraphics
+import ImageIO
 import Metal
-import MetalKit
 import Testing
 
-@testable import StoryboardRendering
+@testable import StoryboardRuntime
 
 @Suite("Oversized textures")
 struct TextureDownscaleTests {
@@ -32,8 +32,8 @@ struct TextureDownscaleTests {
         guard let device = MTLCreateSystemDefaultDevice(),
               let data = png(width: width, height: height)
         else { return nil }
-        return try MTKTextureLoader.Source.data(data)
-            .load(with: MTKTextureLoader(device: device))
+        return try StoryboardImageSource.data(data)
+            .load(device: device, maskBuilder: nil)
     }
 
     /// A background far larger than the stage would otherwise claim most of an

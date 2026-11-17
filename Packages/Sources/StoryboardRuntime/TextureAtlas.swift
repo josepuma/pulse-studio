@@ -1,7 +1,7 @@
 import CoreGraphics
+import Foundation
 import ImageIO
 import Metal
-import MetalKit
 import simd
 import StoryboardCore
 
@@ -10,21 +10,21 @@ import StoryboardCore
 /// A slice is only as useful as the region a sprite actually occupies, so every
 /// entry carries the UV rectangle covering its pixels. Sampling the full slice
 /// instead would stretch each image across the whole page.
-struct TextureAtlas {
+package struct TextureAtlas {
     /// Where one sprite's pixels live inside the array texture.
-    struct Entry {
+    package struct Entry {
         /// Slice index within the array texture.
-        let slice: UInt32
+        package let slice: UInt32
         /// UV rectangle covering the sprite: `(u0, v0, u1, v1)`.
-        let uvRect: SIMD4<Float>
+        package let uvRect: SIMD4<Float>
         /// Original pixel size, used to size the quad.
-        let pixelSize: SIMD2<Float>
+        package let pixelSize: SIMD2<Float>
         /// The image's transparency, for picking on the canvas.
-        var mask: AlphaMask? = nil
+        package var mask: AlphaMask? = nil
     }
 
-    let texture: MTLTexture
-    private(set) var entries: [String: Entry] = [:]
+    package let texture: MTLTexture
+    package private(set) var entries: [String: Entry] = [:]
 
     /// Paths asked for that produced no texture.
     ///
@@ -32,15 +32,15 @@ struct TextureAtlas {
     /// is missing files that may since have appeared". A sprite whose image is
     /// absent draws as a flat quad, which looks the same whether the file is
     /// genuinely gone or was added a second ago.
-    private(set) var missingPaths: Set<String> = []
+    package private(set) var missingPaths: Set<String> = []
 
-    var hasMissingTextures: Bool { !missingPaths.isEmpty }
+    package var hasMissingTextures: Bool { !missingPaths.isEmpty }
 
     /// Page dimension.
     ///
     /// 4096 comfortably fits a 1920×1080 background alongside other sprites;
     /// every Metal GPU family supports at least this size for 2D arrays.
-    static let pageSize = 4096
+    package static let pageSize = 4096
 
     /// What atlas pages, and the sprite textures blitted into them, are stored
     /// as.
@@ -53,7 +53,7 @@ struct TextureAtlas {
     ///
     /// A blit copies bytes without interpreting them, so every texture that
     /// reaches a page has to be this format too.
-    static let pixelFormat: MTLPixelFormat = .rgba8Unorm
+    package static let pixelFormat: MTLPixelFormat = .rgba8Unorm
 
     /// Whether atlas pages carry mipmaps.
     ///
@@ -64,7 +64,7 @@ struct TextureAtlas {
     /// The sampler has to agree. Filtering between levels that do not exist is
     /// undefined — the hardware samples whatever it finds, which appears as
     /// detail the sprite never had.
-    static let isMipmapped = false
+    package static let isMipmapped = false
 
     /// Transparent gutter around each sprite.
     ///
@@ -72,21 +72,23 @@ struct TextureAtlas {
     /// edge bleed into each other — every sprite picks up a border of whatever
     /// sits beside it on the page. The gutter gives the filter transparent
     /// pixels to blend with instead.
-    static let padding = 2
+    package static let padding = 2
 
     // ─── Building ────────────────────────────────────────────────────────────
 
     /// Loads and packs every path the provider can supply.
     ///
+    /// `maskBuilder` is only given by hosts that pick sprites (the editor).
+    ///
     /// Paths that fail to load are simply absent from ``entries``; the renderer
     /// draws those sprites as flat quads instead of failing the whole load.
-    init?(
+    package init?(
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
         paths: [String],
-        textureProvider: (String) -> MTKTextureLoader.Source?,
+        textureProvider: (String) -> StoryboardImageSource?,
+        maskBuilder: AlphaMaskBuilder? = nil,
     ) {
-        let loader = MTKTextureLoader(device: device)
 
         // Load first, then pack: packing needs every size up front, and tall
         // images should be placed before short ones to reduce wasted rows.
@@ -94,7 +96,7 @@ struct TextureAtlas {
         var missing: Set<String> = []
         for path in paths {
             guard let source = textureProvider(path),
-                  let texture = try? source.load(with: loader)
+                  let texture = try? source.load(device: device, maskBuilder: maskBuilder)
             else {
                 missing.insert(path)
                 continue
@@ -233,63 +235,5 @@ struct TextureAtlas {
     }
 
     /// Number of slices in the array texture.
-    var pageCount: Int { texture.arrayLength }
-}
-
-// ─── Packing ─────────────────────────────────────────────────────────────────
-
-/// Shelf packer: fills a page row by row, opening a new page when full.
-///
-/// Simple and good enough for storyboards, where sprites tend to be small and
-/// similar in height. It never revisits a closed shelf, trading some wasted
-/// space for a single pass.
-struct ShelfPacker {
-    struct Slot {
-        let page: Int
-        let x: Int
-        let y: Int
-    }
-
-    private let pageSize: Int
-    private var page = 0
-    private var shelfY = 0
-    private var shelfHeight = 0
-    private var cursorX = 0
-
-    private(set) var pageCount = 1
-
-    init(pageSize: Int) {
-        self.pageSize = pageSize
-    }
-
-    /// Reserves space for `width` × `height`, opening shelves and pages as needed.
-    ///
-    /// - Returns: the slot, or `nil` when the sprite is larger than a whole
-    ///   page and cannot be placed. Callers must skip those rather than copying
-    ///   part of the image: a partial copy paired with the sprite's full size
-    ///   stretches it across its quad.
-    mutating func place(width: Int, height: Int) -> Slot? {
-        guard width <= pageSize, height <= pageSize else { return nil }
-
-        // Current shelf is full — start the next one.
-        if cursorX + width > pageSize {
-            shelfY += shelfHeight
-            shelfHeight = 0
-            cursorX = 0
-        }
-
-        // Page is full — start the next one.
-        if shelfY + height > pageSize {
-            page += 1
-            pageCount = max(pageCount, page + 1)
-            shelfY = 0
-            shelfHeight = 0
-            cursorX = 0
-        }
-
-        let slot = Slot(page: page, x: cursorX, y: shelfY)
-        cursorX += width
-        shelfHeight = max(shelfHeight, height)
-        return slot
-    }
+    package var pageCount: Int { texture.arrayLength }
 }

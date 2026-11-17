@@ -2,6 +2,7 @@ import CoreGraphics
 import Metal
 import MetalKit
 import StoryboardCore
+import StoryboardRuntime
 import Testing
 
 @testable import StoryboardRendering
